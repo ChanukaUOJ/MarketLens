@@ -3,6 +3,10 @@ import os
 BACKEND_BASE_URL = os.getenv("BACKEND_URL", "http://backend:8080/api/v1/crawler")
 BATCH_SIZE = 10
 
+# Browser tabs open at once while crawling detail pages. Each Chromium tab can
+# take a few hundred MB, so keep this low on memory-limited hosts like Choreo.
+CRAWL_CONCURRENCY = int(os.getenv("CRAWL_CONCURRENCY", "2"))
+
 MAX_JOB_FAILURE_RATIO = float(os.getenv("MAX_JOB_FAILURE_RATIO", "0.2"))
 MIN_JOBS_FOR_FAILURE = int(os.getenv("MIN_JOBS_FOR_FAILURE", "20"))
 

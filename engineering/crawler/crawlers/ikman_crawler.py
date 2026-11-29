@@ -10,7 +10,7 @@ from parsers import IkmanParser
 from utils import ThunderAuth
 from pydantic import ValidationError
 from models import RawJobInput
-from config import BATCH_SIZE
+from config import BATCH_SIZE, CRAWL_CONCURRENCY
 
 from crawl4ai import (
     AsyncWebCrawler,
@@ -65,11 +65,32 @@ class IkmanCrawler(BaseJobCrawler):
         job_batch: List[RawJobInput] = []
         usable_jobs = 0
 
+        # Tuned for small containers (Choreo's memory limit can't be raised).
+        # Ten tabs at once got the pod OOM-killed, so: fewer tabs, no images,
+        # no /dev/shm (tiny in Kubernetes), and a capped JS heap. JavaScript
+        # stays on — text_mode would disable it and may break ikman's pages.
         browser_config = BrowserConfig(
-            headless=True, extra_args=["--disable-gpu", "--no-sandbox"]
+            headless=True,
+            light_mode=True,
+            memory_saving_mode=True,
+            avoid_ads=True,
+            extra_args=[
+                "--disable-gpu",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--blink-settings=imagesEnabled=false",
+            ],
         )
+        # max_session_permit is the real limit here. The memory thresholds read
+        # the whole machine's RAM via psutil, not the container's limit: in a
+        # pod they never fire before the OOM kill, and on a busy host they can
+        # stall the crawl for minutes. So they're set high enough to stay out
+        # of the way. (SemaphoreDispatcher doesn't support stream=True.)
         dispatcher = MemoryAdaptiveDispatcher(
-            memory_threshold_percent=80.0, max_session_permit=10
+            memory_threshold_percent=98.0,
+            recovery_threshold_percent=97.0,
+            critical_threshold_percent=99.0,
+            max_session_permit=CRAWL_CONCURRENCY,
         )
 
         async with AsyncWebCrawler(config=browser_config) as crawler:
