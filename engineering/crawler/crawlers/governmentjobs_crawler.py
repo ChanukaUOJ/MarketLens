@@ -21,6 +21,9 @@ pytesseract.pytesseract.tesseract_cmd = "/usr/bin/tesseract"
 # Configuration variable setup
 TESSERACT_LANG = "eng+sin+tam"
 IMAGE_URL = "amazonaws.com/mytutor.lk/vacancy"
+# TEMP (testing): only the first 20 jobs of page 1 are crawled. Remove this and
+# the two "TEMP (testing)" lines in _fetch_job_details to crawl all.
+TEST_MAX_JOBS = 20
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +81,10 @@ class GovernmentJobsCrawler(BaseJobCrawler):
                 )
                 return jobs_data
             total_pages = int(pagination.text.split()[-1])
+            logger.info(f"GovernmentJobs: Total pages detected: {total_pages}")
+
+            # TEMP (testing): crawl only the first page. Remove with TEST_MAX_JOBS.
+            total_pages = 1
 
             for page_num in range(1, total_pages + 1):
                 current_url = base_url.format(page_num)
@@ -97,6 +104,12 @@ class GovernmentJobsCrawler(BaseJobCrawler):
                         f"GovernmentJobs: No jobs found on listing page {page_num}"
                     )
                     continue
+
+                # TEMP (testing): process only the first TEST_MAX_JOBS jobs.
+                job_divs = job_divs[:TEST_MAX_JOBS]
+                logger.info(
+                    f"GovernmentJobs: Test limit: processing {len(job_divs)} jobs."
+                )
 
                 # Iterate through each job
                 for job_div in job_divs:
