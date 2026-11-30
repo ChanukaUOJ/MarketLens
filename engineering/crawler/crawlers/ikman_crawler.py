@@ -59,8 +59,7 @@ class IkmanCrawler(BaseJobCrawler):
 
         logger.info("Ikman: Ikman crawl started.")
 
-        # max_pages = await self._get_last_page_from_text()
-        max_pages = 1
+        max_pages = await self._get_last_page_from_text()
 
         job_batch: List[RawJobInput] = []
         usable_jobs = 0

@@ -64,8 +64,6 @@ class RoosterCrawler(BaseJobCrawler):
             return all_jobs
 
         total_pages = math.ceil(total_jobs / limit)
-        # TEMP (testing): crawl only the first page.
-        total_pages = min(total_pages, 1)
         logger.info(
             f"Rooster: Total jobs to fetch: {total_jobs} over {total_pages} pages."
         )

@@ -25,9 +25,6 @@ pytesseract.pytesseract.tesseract_cmd = "/usr/bin/tesseract"
 LISTING_URL = "https://www.topjobs.lk/applicant/vacancybyfunctionalarea.jsp?FA=&jst=OPEN&sQut=&txtKeyWord=&chkGovt=&chkParttime=&chkWalkin=&chkNGO="
 TESSERACT_LANG = "eng+sin+tam"
 POPUP_WAIT_TIMEOUT = 15000
-# TEMP (testing): only the first 20 jobs of page 1 are crawled. Remove this and
-# the two "TEMP (testing)" lines in _extract_complete_jobs_details to crawl all.
-TEST_MAX_JOBS = 20
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 # Memory-saving Chromium flags for small containers. Playwright already passes
 # --disable-dev-shm-usage, --no-sandbox and turns off extensions and background
@@ -109,9 +106,6 @@ class TopJobsCrawler(BaseJobCrawler):
 
             logger.info(f"TopJobs: Total pages detected: {total_pages}")
 
-            # TEMP (testing): crawl only the first page. Remove with TEST_MAX_JOBS.
-            total_pages = 1
-
             all_jobs = []
 
             for page_num in range(1, total_pages + 1):
@@ -138,10 +132,6 @@ class TopJobsCrawler(BaseJobCrawler):
                 logger.info(
                     f"TopJobs: Found {len(jobs)} jobs. Starting popup processing..."
                 )
-
-                # TEMP (testing): process only the first TEST_MAX_JOBS jobs.
-                jobs = jobs[:TEST_MAX_JOBS]
-                logger.info(f"TopJobs: Test limit: processing {len(jobs)} jobs.")
 
                 for i, job in enumerate(jobs):
                     popup = None
