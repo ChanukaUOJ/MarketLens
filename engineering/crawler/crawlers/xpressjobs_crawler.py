@@ -109,10 +109,8 @@ class XpressJobsCrawler(BaseJobCrawler):
 
                 await asyncio.sleep(10)
 
-            # Move to next page
-            page += 1
-
-            await asyncio.sleep(10)
+            # TEMP (testing): crawl only the first page.
+            break
 
         return final_data
 
