@@ -15,7 +15,7 @@ async def crawl_job():
 
     try:
         manager = CrawlerManager()
-        succeeded_sources = await manager.run_all_crawlers(concurrent=False)
+        succeeded_sources = await manager.run_all_crawlers(concurrent=True)
     except Exception:
         logger.exception("CRITICAL ERROR encountered during execution lifecycle")
         sys.exit(1)
