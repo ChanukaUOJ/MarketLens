@@ -9,8 +9,8 @@ CRAWL_CONCURRENCY = int(os.getenv("CRAWL_CONCURRENCY", "2"))
 
 # Chromium never gives back all the memory a page used, so over thousands of
 # pages a long crawl keeps growing until the container is OOM-killed. The
-# browser crawlers start a fresh browser session after this many pages (ikman)
-# or jobs (topjobs), which frees what the old one held.
+# browser crawlers start a fresh browser session after this many pages (ikman,
+# governmentjobs) or jobs (topjobs), which frees what the old one held.
 BROWSER_RECYCLE_AFTER = int(os.getenv("BROWSER_RECYCLE_AFTER", "200"))
 
 MAX_JOB_FAILURE_RATIO = float(os.getenv("MAX_JOB_FAILURE_RATIO", "0.2"))
