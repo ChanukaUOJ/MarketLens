@@ -47,6 +47,8 @@ AD_IMAGE_LOADED_JS = """
 # Ad pages sometimes stall for a while and then load fine, so a job that
 # times out is tried once more before it counts as failed
 AD_LOAD_ATTEMPTS = 2
+LISTING_FETCH_TIMEOUT = 60
+LISTING_FETCH_ATTEMPTS = 3
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 # Memory-saving Chromium flags for small containers. Playwright already passes
 # --disable-dev-shm-usage, --no-sandbox and turns off extensions and background
@@ -70,7 +72,9 @@ class TopJobsCrawler(BaseJobCrawler):
 
     async def _get_total_pages(self, html: str) -> int:
         soup = BeautifulSoup(html, "html.parser")
-        pagination_div = soup.find("div", class_="pagin-block page-show")
+        # "page-show" is added to this div by the page's JavaScript, so it isn't
+        # in the HTML as served
+        pagination_div = soup.find("div", class_="pagin-block")
 
         if pagination_div:
             text = pagination_div.get_text(strip=True)
@@ -138,10 +142,18 @@ class TopJobsCrawler(BaseJobCrawler):
     # Yields each job as soon as its OCR finishes, so the caller can send
     # batches to the backend while scraping continues instead of at the end.
     async def _iter_jobs(self) -> AsyncIterator[dict]:
-        async with async_playwright() as p:
+        # A client of its own: the one passed to crawl_jobs is for the backend
+        async with (
+            httpx.AsyncClient(
+                headers={"User-Agent": USER_AGENT},
+                timeout=LISTING_FETCH_TIMEOUT,
+                follow_redirects=True,
+            ) as http,
+            async_playwright() as p,
+        ):
             browser = await p.chromium.launch(headless=True, args=BROWSER_ARGS)
             try:
-                async for job in self._iter_jobs_in_browser(browser):
+                async for job in self._iter_jobs_in_browser(browser, http):
                     yield job
             finally:
                 await browser.close()
@@ -149,8 +161,7 @@ class TopJobsCrawler(BaseJobCrawler):
     async def _new_session(self, browser: Browser):
         context = await browser.new_context(user_agent=USER_AGENT)
         await context.route("**/*", self._block_unneeded_requests)
-        page = await context.new_page()
-        return context, page
+        return context
 
     # Only topjobs' own pages, scripts, styles and ad images (/logo/...) are
     # needed. Trackers and other images sometimes hang for minutes, holding up
@@ -192,15 +203,36 @@ class TopJobsCrawler(BaseJobCrawler):
                     f"{str(e).splitlines()[0]}"
                 )
 
-    async def _iter_jobs_in_browser(self, browser: Browser) -> AsyncIterator[dict]:
-        context, page = await self._new_session(browser)
+    # The listing is plain HTML (about 2 MB, ~950 rows), so it's fetched without
+    # the browser: over HTTP it takes a few seconds, while Chromium often
+    # couldn't finish loading and laying it out within 30s on Choreo.
+    async def _fetch_listing(self, http: httpx.AsyncClient, page_num: int) -> str:
+        url = f"{LISTING_URL}&pageNo={page_num}"
+        for attempt in range(1, LISTING_FETCH_ATTEMPTS + 1):
+            try:
+                response = await http.get(url)
+                response.raise_for_status()
+                return response.text
+            except httpx.HTTPError as e:
+                if attempt == LISTING_FETCH_ATTEMPTS:
+                    raise
+                logger.warning(
+                    f"TopJobs: Fetching listing page {page_num} failed "
+                    f"(attempt {attempt}/{LISTING_FETCH_ATTEMPTS}), retrying: {e!r}"
+                )
+                await asyncio.sleep(5)
 
-        # `context` and `page` are replaced as the crawl goes (see below); the
-        # finally closes whichever session is current when the crawl ends
+    async def _iter_jobs_in_browser(
+        self, browser: Browser, http: httpx.AsyncClient
+    ) -> AsyncIterator[dict]:
+        context = await self._new_session(browser)
+
+        # `context` is replaced as the crawl goes (see below); the finally
+        # closes whichever session is current when the crawl ends
         try:
             try:
-                await page.goto(f"{LISTING_URL}&pageNo=1", wait_until="networkidle")
-                total_pages = await self._get_total_pages(await page.content())
+                first_listing_html = await self._fetch_listing(http, 1)
+                total_pages = await self._get_total_pages(first_listing_html)
             except Exception as e:
                 self._mark_page_failure(
                     f"TopJobs: Failed to load the first listing page: {e}"
@@ -221,9 +253,11 @@ class TopJobsCrawler(BaseJobCrawler):
                 listing_url = f"{LISTING_URL}&pageNo={page_num}"
                 logger.info(f"TopJobs: Scraping page {page_num} of {total_pages}...")
                 try:
-                    if page_num > 1:
-                        await page.goto(listing_url, wait_until="networkidle")
-                    content = await page.content()
+                    content = (
+                        first_listing_html
+                        if page_num == 1
+                        else await self._fetch_listing(http, page_num)
+                    )
                 except Exception as e:
                     self._mark_page_failure(
                         f"TopJobs: Failed to load listing page {page_num}: {e}"
@@ -254,10 +288,7 @@ class TopJobsCrawler(BaseJobCrawler):
                             f"TopJobs: Starting a fresh browser session after {reason}"
                         )
                         await context.close()
-                        # Ads are opened by URL, so the fresh session doesn't
-                        # need the listing page reloaded; `page` is only used
-                        # for the next listing page
-                        context, page = await self._new_session(browser)
+                        context = await self._new_session(browser)
                         jobs_in_session = 0
                         consecutive_failures = 0
                     jobs_in_session += 1
