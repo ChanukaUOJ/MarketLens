@@ -16,7 +16,7 @@ from .source_names import TOPJOBS
 from utils import ThunderAuth
 from parsers import TopJobsParser
 from models import RawJobInput
-from config import BATCH_SIZE
+from config import BATCH_SIZE, BROWSER_RECYCLE_AFTER
 
 
 # pytesseract path setup in docker container
@@ -36,6 +36,24 @@ BROWSER_ARGS = [
     "--aggressive-cache-discard",
     "--js-flags=--max-old-space-size=512",
 ]
+
+# Clicks a listing row, found by its topjobs job number (the 3rd argument of
+# the row's onclick="createAlert(...)"). Rows can't be found by position after
+# the listing is reloaded: new postings shift every row down. Only rows with
+# no job number fall back to the row's id.
+CLICK_JOB_ROW_JS = """
+([jobNumber, rowId]) => {
+    let row = null;
+    if (jobNumber) {
+        row = Array.from(document.querySelectorAll('tr[onclick*="createAlert"]'))
+            .find(r => r.getAttribute('onclick').split("'")[5] === jobNumber);
+    } else {
+        row = document.getElementById(rowId);
+    }
+    if (!row) throw new Error(`job row ${jobNumber || rowId} not found on the listing page`);
+    row.click();
+}
+"""
 
 logger = logging.getLogger(__name__)
 
@@ -71,9 +89,15 @@ class TopJobsCrawler(BaseJobCrawler):
             if len(tds) < 6:
                 continue
 
+            # createAlert('<index>','<code>','<job number>',...): the job number
+            # stays the same when the listing is reloaded, the row id doesn't
+            onclick_args = re.findall(r"'([^']*)'", row.get("onclick", ""))
+            job_number = onclick_args[2] if len(onclick_args) > 2 else None
+
             jobs.append(
                 {
                     "row_id": row_id,
+                    "job_number": job_number,
                     "title": tds[2].find("h2").text.strip()
                     if tds[2].find("h2")
                     else "",
@@ -100,123 +124,161 @@ class TopJobsCrawler(BaseJobCrawler):
             finally:
                 await browser.close()
 
-    async def _iter_jobs_in_browser(self, browser: Browser) -> AsyncIterator[dict]:
+    async def _new_session(self, browser: Browser):
         context = await browser.new_context(user_agent=USER_AGENT)
         page = await context.new_page()
+        return context, page
 
+    async def _iter_jobs_in_browser(self, browser: Browser) -> AsyncIterator[dict]:
+        context, page = await self._new_session(browser)
+
+        # `context` and `page` are replaced as the crawl goes (see below); the
+        # finally closes whichever session is current when the crawl ends
         try:
-            await page.goto(f"{LISTING_URL}&pageNo=1", wait_until="networkidle")
-            total_pages = await self._get_total_pages(await page.content())
-        except Exception as e:
-            self._mark_page_failure(
-                f"TopJobs: Failed to load the first listing page: {e}"
-            )
-            return
-
-        logger.info(f"TopJobs: Total pages detected: {total_pages}")
-
-        for page_num in range(1, total_pages + 1):
-            logger.info(f"TopJobs: Scraping page {page_num} of {total_pages}...")
             try:
-                if page_num > 1:
-                    await page.goto(
-                        f"{LISTING_URL}&pageNo={page_num}",
-                        wait_until="networkidle",
-                    )
-                content = await page.content()
+                await page.goto(f"{LISTING_URL}&pageNo=1", wait_until="networkidle")
+                total_pages = await self._get_total_pages(await page.content())
             except Exception as e:
                 self._mark_page_failure(
-                    f"TopJobs: Failed to load listing page {page_num}: {e}"
+                    f"TopJobs: Failed to load the first listing page: {e}"
                 )
-                continue
+                return
 
-            jobs = await self._parse_listing_html(content)
-            if not jobs:
-                self._mark_page_failure(
-                    f"TopJobs: No jobs found on listing page {page_num}"
-                )
-                continue
-            logger.info(
-                f"TopJobs: Found {len(jobs)} jobs. Starting popup processing..."
-            )
+            logger.info(f"TopJobs: Total pages detected: {total_pages}")
 
-            for i, job in enumerate(jobs, start=1):
-                logger.info(
-                    f"TopJobs: Processing job {i}/{len(jobs)} on page {page_num} "
-                    f"({job['row_id']}): {job['title']} at {job['employer']}"
-                )
-                popup = None
+            # Every popup is opened from the listing page, so over thousands of
+            # jobs that page and its browser session keep growing until the
+            # container is OOM-killed. A fresh session every
+            # BROWSER_RECYCLE_AFTER jobs frees what the old one held.
+            jobs_in_session = 0
+
+            for page_num in range(1, total_pages + 1):
+                listing_url = f"{LISTING_URL}&pageNo={page_num}"
+                logger.info(f"TopJobs: Scraping page {page_num} of {total_pages}...")
                 try:
-                    await asyncio.sleep(3)
+                    if page_num > 1:
+                        await page.goto(listing_url, wait_until="networkidle")
+                    content = await page.content()
+                except Exception as e:
+                    self._mark_page_failure(
+                        f"TopJobs: Failed to load listing page {page_num}: {e}"
+                    )
+                    continue
 
-                    async with context.expect_page(
-                        timeout=POPUP_WAIT_TIMEOUT
-                    ) as popup_info:
-                        await page.evaluate(
-                            f"document.getElementById('{job['row_id']}').click()"
+                jobs = await self._parse_listing_html(content)
+                if not jobs:
+                    self._mark_page_failure(
+                        f"TopJobs: No jobs found on listing page {page_num}"
+                    )
+                    continue
+                logger.info(
+                    f"TopJobs: Found {len(jobs)} jobs. Starting popup processing..."
+                )
+
+                for i, job in enumerate(jobs, start=1):
+                    if jobs_in_session >= BROWSER_RECYCLE_AFTER:
+                        logger.info(
+                            f"TopJobs: Starting a fresh browser session after "
+                            f"{jobs_in_session} jobs"
+                        )
+                        await context.close()
+                        context, page = await self._new_session(browser)
+                        jobs_in_session = 0
+                        try:
+                            await page.goto(listing_url, wait_until="networkidle")
+                        except Exception as e:
+                            self._mark_page_failure(
+                                f"TopJobs: Failed to reload listing page {page_num} "
+                                f"in a fresh browser session: {e}"
+                            )
+                            break
+                    jobs_in_session += 1
+
+                    logger.info(
+                        f"TopJobs: Processing job {i}/{len(jobs)} on page {page_num} "
+                        f"({job['job_number'] or job['row_id']}): "
+                        f"{job['title']} at {job['employer']}"
+                    )
+                    popup = None
+                    try:
+                        await asyncio.sleep(3)
+
+                        async with context.expect_page(
+                            timeout=POPUP_WAIT_TIMEOUT
+                        ) as popup_info:
+                            await page.evaluate(
+                                CLICK_JOB_ROW_JS, [job["job_number"], job["row_id"]]
+                            )
+
+                        popup = await popup_info.value
+                        await popup.wait_for_load_state("networkidle")
+
+                        all_images = popup.locator("img")
+                        img_locator = None
+
+                        for count in range(await all_images.count()):
+                            candidate = all_images.nth(count)
+                            box = await candidate.bounding_box()
+                            if box and box["width"] > 500:
+                                img_locator = candidate
+                                break
+
+                        if not img_locator:
+                            logger.error(
+                                "TopJobs: Could not find a large advertisement image."
+                            )
+                            self._count_jobs(failed=1)
+                            continue
+
+                        await img_locator.wait_for(
+                            state="visible", timeout=POPUP_WAIT_TIMEOUT
+                        )
+                        screenshot_bytes = await img_locator.screenshot()
+                        # Close before OCR so the tab isn't held during Tesseract
+                        await popup.close()
+                        popup = None
+
+                        # OCR Processing
+                        image = Image.open(io.BytesIO(screenshot_bytes)).convert("L")
+                        if image.width < 1400:
+                            scale = 1400 / image.width
+                            image = image.resize(
+                                (int(image.width * scale), int(image.height * scale))
+                            )
+
+                        image = image.point(lambda x: 0 if x < 180 else 255, "1")
+                        job["ocr_text"] = " ".join(
+                            pytesseract.image_to_string(
+                                image, lang=TESSERACT_LANG
+                            ).split()
                         )
 
-                    popup = await popup_info.value
-                    await popup.wait_for_load_state("networkidle")
+                        self._count_jobs()
 
-                    all_images = popup.locator("img")
-                    img_locator = None
-
-                    for count in range(await all_images.count()):
-                        candidate = all_images.nth(count)
-                        box = await candidate.bounding_box()
-                        if box and box["width"] > 500:
-                            img_locator = candidate
-                            break
-
-                    if not img_locator:
+                    except Exception as e:
                         logger.error(
-                            "TopJobs: Could not find a large advertisement image."
+                            f"TopJobs: Failed to process "
+                            f"{job['job_number'] or job['row_id']}: {e}"
                         )
                         self._count_jobs(failed=1)
-                        continue
-
-                    await img_locator.wait_for(
-                        state="visible", timeout=POPUP_WAIT_TIMEOUT
-                    )
-                    screenshot_bytes = await img_locator.screenshot()
-                    # Close before OCR so the tab isn't held during Tesseract
-                    await popup.close()
-                    popup = None
-
-                    # OCR Processing
-                    image = Image.open(io.BytesIO(screenshot_bytes)).convert("L")
-                    if image.width < 1400:
-                        scale = 1400 / image.width
-                        image = image.resize(
-                            (int(image.width * scale), int(image.height * scale))
-                        )
-
-                    image = image.point(lambda x: 0 if x < 180 else 255, "1")
-                    job["ocr_text"] = " ".join(
-                        pytesseract.image_to_string(image, lang=TESSERACT_LANG).split()
-                    )
-
-                    self._count_jobs()
-
-                except Exception as e:
-                    logger.error(f"TopJobs: Failed to process {job['row_id']}: {e}")
-                    self._count_jobs(failed=1)
-                    job["error"] = str(e)
-                else:
-                    # Outside the try so a failure while the caller handles the
-                    # job isn't logged and counted as a scraping failure
-                    yield job
-                finally:
-                    # A popup left open by a failed step would stay alive
-                    # for the rest of the run, one more tab per failed job
-                    if popup is not None:
-                        try:
-                            await popup.close()
-                        except Exception as e:
-                            logger.warning(
-                                f"TopJobs: Could not close popup for {job['row_id']}: {e}"
-                            )
+                        job["error"] = str(e)
+                    else:
+                        # Outside the try so a failure while the caller handles
+                        # the job isn't logged and counted as a scraping failure
+                        yield job
+                    finally:
+                        # A popup left open by a failed step would stay alive
+                        # for the rest of the run, one more tab per failed job
+                        if popup is not None:
+                            try:
+                                await popup.close()
+                            except Exception as e:
+                                logger.warning(
+                                    f"TopJobs: Could not close popup for "
+                                    f"{job['job_number'] or job['row_id']}: {e}"
+                                )
+        finally:
+            await context.close()
 
     async def crawl_jobs(
         self,
