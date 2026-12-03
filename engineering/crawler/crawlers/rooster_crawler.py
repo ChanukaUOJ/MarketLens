@@ -26,7 +26,7 @@ class RoosterCrawler(BaseJobCrawler):
     # Yields each job as soon as its page is fetched, so the caller can send
     # batches to the backend while crawling continues instead of at the end.
     async def _iter_jobs(self, async_client: httpx.AsyncClient) -> AsyncIterator[dict]:
-        base_url = "https://api.rooster.jobs/jobSearch/jobs/search"
+        base_url = "https://api.rooster.jobs/jobSearch/jobs/"
         limit = 20
 
         # Initial call to get total count
