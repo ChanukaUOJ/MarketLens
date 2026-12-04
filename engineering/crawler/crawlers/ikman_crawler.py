@@ -102,7 +102,7 @@ class IkmanCrawler(BaseJobCrawler):
             logger.info(
                 f"Ikman: Total Ads: {total_ads}, Calculated Last Page: {last_page}"
             )
-            return 1
+            return last_page
         self._mark_page_failure("Ikman: Could not find the total ad count text.")
         return 1
 
